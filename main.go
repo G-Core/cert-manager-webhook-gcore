@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -114,7 +116,7 @@ func (c *gcoreDNSProviderSolver) Present(ch *v1alpha1.ChallengeRequest) error {
 
 	err = c.upsertTxtRecord(ctx, sdk, ch)
 	if err != nil {
-		return fmt.Errorf("detect zone: %w", err)
+		return fmt.Errorf("present txt record: %w", err)
 	}
 
 	return nil
@@ -222,22 +224,38 @@ func (c *gcoreDNSProviderSolver) upsertTxtRecord(ctx context.Context, sdk *dnssd
 	}
 	recordsToAdd := []dnssdk.ResourceRecord{{Content: []interface{}{ch.Key}, Enabled: true}}
 	rrset, err := sdk.RRSet(ctx, zone, fqdn, txtType)
-	if err == nil {
-		rrset.Records = append(rrset.Records, recordsToAdd...)
-		err = sdk.UpdateRRSet(ctx, zone, fqdn, txtType, rrset)
+	if err != nil {
+		// APIError is returned by value, so the errors.As target must be a value, not a pointer.
+		var apiErr dnssdk.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
+			return fmt.Errorf("fetch rrset: %w", err)
+		}
+		err = sdk.CreateRRSet(ctx, zone, fqdn, txtType, dnssdk.RRSet{TTL: c.ttl, Records: recordsToAdd})
 		if err != nil {
+			return fmt.Errorf("create rrset: %w", err)
+		}
+		return nil
+	}
+
+	// Present must be idempotent: an earlier attempt may have written this value already.
+	for i := range rrset.Records {
+		content := rrset.Records[i].Content
+		if len(content) == 0 || content[0] != ch.Key {
+			continue
+		}
+		if rrset.Records[i].Enabled {
+			return nil
+		}
+		rrset.Records[i].Enabled = true
+		if err := sdk.UpdateRRSet(ctx, zone, fqdn, txtType, rrset); err != nil {
 			return fmt.Errorf("update rrset: %w", err)
 		}
 		return nil
 	}
-	err = sdk.AddZoneRRSet(ctx,
-		zone,
-		fqdn,
-		txtType,
-		recordsToAdd,
-		c.ttl)
-	if err != nil {
-		return fmt.Errorf("add rrset: %w", err)
+
+	rrset.Records = append(rrset.Records, recordsToAdd...)
+	if err := sdk.UpdateRRSet(ctx, zone, fqdn, txtType, rrset); err != nil {
+		return fmt.Errorf("update rrset: %w", err)
 	}
 	return nil
 }
